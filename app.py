@@ -1,9 +1,10 @@
-import os, json, sqlite3, hashlib, time
+import os, json, sqlite3, hashlib, time, html, secrets
 from datetime import datetime, timezone
 from typing import Optional
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 APP_NAME = "Alerta Super Odds Cloud"
 DB_PATH = os.getenv("DB_PATH", "data/alerts.db")
@@ -17,6 +18,14 @@ DEDUP_SECONDS = int(os.getenv("DEDUP_SECONDS", "21600"))
 SITES = {"99play", "betarobet", "br365", "oddsturbo", "finta", "velvetspin"}
 
 app = FastAPI(title=APP_NAME, version="1.0.0")
+
+bearer = HTTPBearer(auto_error=False)
+
+def check_token(cred: Optional[HTTPAuthorizationCredentials] = Depends(bearer)):
+    if not WEBHOOK_SECRET:
+        raise HTTPException(503, "Configure WEBHOOK_SECRET no ambiente.")
+    if not cred or not secrets.compare_digest(cred.credentials.encode(), WEBHOOK_SECRET.encode()):
+        raise HTTPException(401, "Não autorizado.")
 
 def db():
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
@@ -70,7 +79,7 @@ async def dashboard():
     total = conn.execute("SELECT COUNT(*) n FROM alerts").fetchone()["n"]
     conn.close()
     body = "".join(
-        f"<tr><td>{r['received_at']}</td><td>{r['site']}</td><td>{r['event_name']}</td><td>{r['odd']:.2f}</td><td>{r['telegram_status']}</td></tr>"
+        f"<tr><td>{r['received_at']}</td><td>{r['site']}</td><td>{html.escape(r['event_name'])}</td><td>{r['odd']:.2f}</td><td>{html.escape(r['telegram_status'])}</td></tr>"
         for r in rows
     )
     return f"""<!doctype html><html lang='pt-br'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
@@ -97,12 +106,8 @@ async def alerts(limit: int = 50):
     conn.close()
     return [dict(r) for r in rows]
 
-@app.post("/webhook/{site}")
-async def receive(site: str, request: Request, authorization: Optional[str] = Header(default=None)):
-    if not WEBHOOK_SECRET:
-        raise HTTPException(503, "Configure WEBHOOK_SECRET no ambiente.")
-    if authorization != f"Bearer {WEBHOOK_SECRET}":
-        raise HTTPException(401, "Não autorizado.")
+@app.post("/webhook/{site}", dependencies=[Depends(check_token)])
+async def receive(site: str, request: Request):
     site = normalize_site(site)
     try:
         data = await request.json()
@@ -135,7 +140,7 @@ async def receive(site: str, request: Request, authorization: Optional[str] = He
     alert_id = cur.lastrowid
     conn.close()
 
-    msg = f"🔔 SUPER ODD | {site.upper()}\\n{event_name}\\nOdd: {odd:.2f}\\nRecebido: {received}"
+    msg = f"🔔 SUPER ODD | {site.upper()}\n{event_name}\nOdd: {odd:.2f}\nRecebido: {received}"
     sent, err = await telegram_send(msg)
     conn = db()
     conn.execute("UPDATE alerts SET telegram_status=? WHERE id=?", ("enviado" if sent else f"falha: {err[:160]}", alert_id))
@@ -145,10 +150,8 @@ async def receive(site: str, request: Request, authorization: Optional[str] = He
     conn.close()
     return {"accepted": True, "id": alert_id, "telegram_sent": sent, "detail": err if not sent else "ok"}
 
-@app.post("/api/test-telegram")
-async def test_telegram(authorization: Optional[str] = Header(default=None)):
-    if not WEBHOOK_SECRET or authorization != f"Bearer {WEBHOOK_SECRET}":
-        raise HTTPException(401, "Não autorizado.")
+@app.post("/api/test-telegram", dependencies=[Depends(check_token)])
+async def test_telegram():
     ok, err = await telegram_send("✅ Teste do Alerta Super Odds Cloud: integração recebendo mensagens.")
     if not ok:
         raise HTTPException(502, err)
